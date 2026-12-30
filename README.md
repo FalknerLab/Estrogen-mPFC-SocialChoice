@@ -270,4 +270,18 @@ as it populates the variables that block documents.
 
 ---
 
+## License
+
+BSD 3-Clause License — `SPDX-License-Identifier: BSD-3-Clause`
+Full text: https://opensource.org/license/bsd-3-clause
+
+Copyright (c) 2026, Falkner Lab
+All rights reserved.
+
+This applies to the code in this folder. The bundled third-party packages keep
+their own licenses: `utils/cbrewer` is BSD 2-clause and `utils/magma` is
+Apache 2.0, each with its license text in its own folder.
+
+---
+
 MMA, Falkner Lab
