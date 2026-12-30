@@ -3,12 +3,6 @@
 % The recurrent weight of each population and mutual inhibition weights
 % are set based on the measured within-cluster and between-cluster connection probability 
 % of the spike cross-covariance graphs; everything else is held identical across hormone states. 
-% The model then asks if the measured change in recurrent coupling, on its own, 
-% enough to deepen the attractor wells and lengthen state occupancy?
-%
-% One free scaling (k) relates a dimensionless connection probability to a
-% synaptic weight, and it is the same number in both conditions, so the
-% low-vs-high-E2 difference is inherited from the measurement.
 %
 % ----------------------------------------------------------------------------
 % INPUTS
@@ -25,12 +19,15 @@
 % OUTPUTS
 % ----------------------------------------------------------------------------
 % conditions    1 x 2 struct    weights and attractor locations per hormone state
-% dwell_ms      [2 x nTrials]   time in the x-dominant state per simulated trial
+% dwell_ms      [2 x nTrials]   OCCUPANCY of the x-dominant state per simulated
+%                               trial, in ms: sum(state == x-dominant)*dt over a
+%                               fixed T_sim window. 
 %
 % ----------------------------------------------------------------------------
 % DEPENDENCIES
 % ----------------------------------------------------------------------------
-%   cbrewer   - colormap helper (MATLAB File Exchange). Not redistributed.
+%   cbrewer   - colormap helper (MATLAB File Exchange), bundled in
+%               utils/cbrewer and added to the path by this script.
 % Integration and attractor finding are implemented here; no simulation toolbox
 % is used.
 %
@@ -41,8 +38,26 @@ close all
 clearvars
 
 %% 0. Configuration
+% Random-number seed. The simulation itself is stochastic: Section 4 draws the
+% initial condition and then an independent Gaussian noise term at every 
+% integration step. Results therefore change run to run unless the seed is
+% fixed. Change the value, or comment the line out, to draw a different
+% realisation; none of the conclusions should depend on the seed.
+rng(2,'twister');
 
-save_dir = pwd;
+
+% Outputs are written to a demo_output/ folder beside this script, so repeated
+% runs do not scatter .mat files into whatever folder MATLAB happens to be in
+% (run() changes the working directory to the script's folder, pwd does not).
+script_dir = fileparts(mfilename('fullpath'));
+if isempty(script_dir) == 1
+    script_dir = pwd;   % running section-by-section from the editor
+end
+
+% cbrewer, used below for the colour tables, ships in utils/ next to this
+% script, so there is nothing to download or add to the path by hand.
+addpath(fullfile(script_dir,'utils','cbrewer'));
+save_dir = fullfile(script_dir,'demo_output');
 % save_dir = '<path to output folder>';
 
 col_male   = [0.13 0.44 0.71];   % x-population / male-preferring
@@ -58,6 +73,18 @@ col_high   = [0.80 0.10 0.45];   % high E2
 % CP_within_high = temp.fc_model_init.pos.high_E2.within_cp_beh_mousewise_median(1:2);
 % CP_inh_low     = temp.fc_model_init.neg.low_E2.between_cp;
 % CP_inh_high    = temp.fc_model_init.neg.high_E2.between_cp;
+
+% DEMO DATA. Runs out of the box on the values shipped in demo_data/. Unlike
+% the other demo inputs these are not a subset: they are the consolidated
+% connection probabilities across all subjects, i.e. the same four numbers the
+% manuscript's model is initialized with.
+script_dir     = fileparts(mfilename('fullpath'));
+temp           = load(fullfile(script_dir,'demo_data','demo_two_node_cp.mat'));
+CP_within_low  = temp.CP_within_low;
+CP_within_high = temp.CP_within_high;
+CP_inh_low     = temp.CP_inh_low;
+CP_inh_high    = temp.CP_inh_high;
+clear temp
 
 
 fprintf('CP_within [M F]: low E2 = [%.4f %.4f] | high E2 = [%.4f %.4f]\n', ...
@@ -106,13 +133,17 @@ title('f(u) = 0.5\cdottanh(u - 0.5) + 0.5');
 box off
 
 %% 3. Weights from the connection probabilities
-% w_self = k*CP_within. k is a CHOSEN scaling, not an optimum: it was picked so
-% that the low-E2 operating point sits just inside the bistable regime.
+% w_self = k*CP_within. k is a chosen scaling factor: it was picked so
+% that both the low-E2 and high-E2 operating points sit inside the bistable regime.
 % It is the only free scaling between data and model and is identical across hormone states, 
 % so the E2 effect on w_self comes entirely from the data.
-%
 % w_inh is a constant, held fixed across states, mirroring negative x-cov
 % connection probability data.
+
+% The scaling from connection probability to weight is arbitrary - so k is placed in the middle 
+% of the bistable regime rather than near either edge. Past one edge both populations are high at
+% once and past the other both stay low, bistability is the assumption the data support. 
+% The check below reports the attractors found and warns if a changed k has left that regime.
 
 k_scale     = 100;
 w_inh_model = 1.8;
@@ -141,6 +172,27 @@ for c = 1:2
         conditions(c).label, conditions(c).ws_x, conditions(c).ws_y, n_att);
     for a = 1:size(att_loc,1)
         fprintf('           (x,y) = (%.3f, %.3f)\n', att_loc(a,1), att_loc(a,2));
+    end
+
+    % Warn if this k has left the clean bistable regime described above, so a
+    % changed k does not quietly produce a figure that means something else.
+    % The test is for a COMPETING PAIR, not a count. Attractors that sit close
+    % together can be counted separately by the tolerance in count_attractors,
+    % so a count of two or more does not by itself mean the network has a
+    % choice to make; it needs one x-dominant and one y-dominant state.
+    has_x      = any(att_loc(:,1) > att_loc(:,2) + margin);
+    has_y      = any(att_loc(:,2) > att_loc(:,1) + margin);
+    n_coactive = nnz(att_loc(:,1) > 0.5 & att_loc(:,2) > 0.5);
+    if has_x == 0 || has_y == 0
+        warning(['%s has no competing pair of states at k = %d (x-dominant ' ...
+                 'found: %d, y-dominant found: %d), so there is no ' ...
+                 'competition to measure. See the note on k above Section 3.'], ...
+                 conditions(c).label, k_scale, has_x, has_y);
+    elseif n_coactive > 0
+        warning(['%s has a co-active attractor at k = %d (both populations ' ...
+                 'high at once), so mutual inhibition is no longer winner-' ...
+                 'take-all. See the note on k above Section 3.'], ...
+                 conditions(c).label, k_scale);
     end
 end
 
@@ -221,7 +273,7 @@ end
 sgtitle('Stochastic trajectories (smoothed for display)');
 
 % --- 5b. Dwell time ---------------------------------------------------------
-% State at each timepoint: 1 = x-dominant, 2 = y-dominant, 3 = undecided, using
+% State at each timepoint: 1 = x-dominant (Male), 2 = y-dominant (Female), 3 = Transition, using
 % a fixed margin around the x = y diagonal. Dwell time is the total time in the x-dominant state. 
 
 dwell_ms = zeros(2, n_trials_sim);
@@ -282,7 +334,7 @@ box off
 
 %% 6. Save
 
-save_output = 0;%flip to 1 to save to local directory
+save_output = 1;%flip to 0 to skip writing outputs to disk
 
 if save_output == 1
     two_node_model = struct;
@@ -300,8 +352,10 @@ if save_output == 1
     two_node_model.margin          = margin;
     two_node_model.n_trials_sim    = n_trials_sim;
     two_node_model.dwell_ms        = dwell_ms;
-    two_node_model.notes           = ['Simulated dwell time in the x-dominant state; ' ...
-        'n_trials_sim is a chosen setting, so report it alongside any contrast.'];
+    two_node_model.notes           = ['Windowed occupancy of the x-dominant state over T_sim, ' ...
+        'not a first-passage escape time: trials that never escape are censored at T_sim, ' ...
+        'so absolute values scale with T_sim and only the high/low ratio is interpretable. ' ...
+        'T_sim and n_trials_sim are chosen settings, so report them alongside any contrast.'];
 
     if exist(save_dir,'dir') == 0
         mkdir(save_dir);

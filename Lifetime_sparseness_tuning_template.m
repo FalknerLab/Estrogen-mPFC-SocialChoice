@@ -12,8 +12,8 @@
 % ----------------------------------------------------------------------------
 % raster_sess
 %   1 x nSessions cell. Each cell is a 1 x nUnits cell. Each of those is a
-%   1 x nStates cell of [nTrials_js x nSamples] spike rasters for one unit in
-%   one behavioral state: one row per episode of that state, binned at
+%   1 x nStates cell of [nEvents_js x nSamples] spike rasters for one unit in
+%   one behavioral state: one row per event of that state, binned at
 %   raster_fs (1 ms bins here), spanning state_start to state_end relative to
 %   state onset. Values are spike counts per bin (0/1 at 1 ms).
 %   nSamples must be the same for every unit and state.
@@ -40,11 +40,17 @@
 %                            spike-count check
 %
 % ----------------------------------------------------------------------------
+% WHAT IT PLOTS
+% ----------------------------------------------------------------------------
+% One figure for each unit: its rasters in each state, the PSTHs they average
+% to, the fold change from baseline those are converted into, and the point on
+% the simplex that the resulting three numbers define. 
+%
+% ----------------------------------------------------------------------------
 % DEPENDENCIES
 % ----------------------------------------------------------------------------
-%   plotSpikeRaster  - raster plotting (MATLAB File Exchange, J. Chiou). 
-%   vline, hline     - reference lines (MATLAB File Exchange, B. Kuczenski).
-%   cbrewer          - colormap helper (MATLAB File Exchange).
+%   cbrewer          - colormap helper (MATLAB File Exchange), bundled in
+%                      utils/cbrewer and added to the path by this script.
 %
 % MMA, Falkner Lab
 % ----------------------------------------------------------------------------
@@ -54,7 +60,18 @@ clearvars
 
 %% 0. Configuration
 
-save_dir = pwd;
+% Outputs are written to a demo_output/ folder beside this script, so repeated
+% runs do not scatter .mat files into whatever folder MATLAB happens to be in
+% (run() changes the working directory to the script's folder, pwd does not).
+script_dir = fileparts(mfilename('fullpath'));
+if isempty(script_dir) == 1
+    script_dir = pwd;   % running section-by-section from the editor
+end
+
+% cbrewer, used below for the colour tables, ships in utils/ next to this
+% script, so there is nothing to download or add to the path by hand.
+addpath(fullfile(script_dir,'utils','cbrewer'));
+save_dir = fullfile(script_dir,'demo_output');
 % save_dir = '<path to output folder>';
 
 raster_fs    = 1000;          % Hz; 1 ms raster bins
@@ -75,9 +92,10 @@ z_thresh     = 3;             % |z| a unit must reach to be called responsive
 % near-empty baseline produces a huge and meaningless AUC; this catches those
 % before they enter the LS distribution.
 check_min_spikes  = 1;        % 1 - apply; 0 - skip
-min_spikes_thresh = 6;
+min_spikes_thresh = 1;
 
-% Figure selection
+% Which unit the figure is drawn for. The demo input holds a single unit, so
+% both are 1; with a fuller raster_sess, point them at the unit you want.
 example_sess      = 1;
 example_unit_idx  = 1;        % index into raster_sess{example_sess}
 
@@ -90,10 +108,20 @@ behav_state_colors = cell2mat(cellfun(@(x) x(7,:), CT, 'UniformOutput', false)')
 CT_sparseness = cbrewer('seq','YlOrRd',11,'pchip');   % pale = dense, red = sparse
 
 %% 1. Load inputs
-% Replace with however your rasters are stored. The commented block shows the
-% layout this study used (one master struct per recording day, units already
-% filtered by region and firing-rate veto).
+% Demo input: two sessions of one subject, shipped in demo_data/ beside this
+% script. Replace this load with your own data in the shape described under
+% INPUTS above, or point it at a file of your own with the same variables.
+temp = load(fullfile(script_dir,'demo_data','demo_rasters.mat'));
 
+raster_sess    = temp.raster_sess;
+unit_ids_sess  = temp.unit_ids_sess;
+session_labels = temp.session_labels;
+state_labels   = temp.state_labels;
+clear temp
+
+% The commented block shows the layout this study used (one master struct per
+% recording day, units already filtered by region and firing-rate veto).
+%
 % root        = '<path to data>';
 % temp        = load(fullfile(root,'<date>','master_struct_units_<date>.mat'));
 % units       = temp.master_struct.units;
@@ -232,18 +260,37 @@ rasters = raster_sess{s}{clu};
 
 % Left column: one raster per state. Right column: the quantities derived from
 % them, in the order they are computed.
-figure('Color','w');
+
+figure('Color','w','Position',[100 60 900 760]);
 
 % --- per-state rasters ---
 for st = 1:num_behav_states
     subplot(num_behav_states,2,2*st-1);
-    LineFormat = struct('Color',behav_state_colors(st,:),'LineWidth',1,'LineStyle','-');
-    plotSpikeRaster(logical(rasters{st}),'PlotType','vertline','LineFormat',LineFormat);
+    % Draw the raster: one short vertical tick per spike, at the time bin
+    % holding it and centred on its event row. The matrix is taken as
+    % logical, so a bin holding two spikes draws one tick.
+    % Every tick is drawn in a single plot call: the segments are stacked
+    % into one pair of vectors separated by NaN, which breaks the line
+    % between them, because one plot call with gaps is far faster than a
+    % loop over spikes.
+    [ev_idx, bin_idx] = find(logical(rasters{st}));
+    ev_idx  = ev_idx(:)';
+    bin_idx = bin_idx(:)';
+    tick_x = [bin_idx;       bin_idx;       NaN(size(bin_idx))];
+    tick_y = [ev_idx - 0.5;  ev_idx + 0.5;  NaN(size(ev_idx))];
+    plot(tick_x(:), tick_y(:), '-', ...
+        'Color', behav_state_colors(st,:), 'LineWidth', 1);
     hold on
-    vline(onset_idx,'k--');
+    % Event 1 at the top, counting downwards, which is the usual convention.
+    ylim([0 size(rasters{st},1) + 1]);
+    set(gca,'YDir','reverse');
+    xline(onset_idx,'k--');
     xticks(1 : raster_fs : numel(t_ms));
     xticklabels(state_start:state_end-1);
-    ylabel('Episodes');
+    ylabel('Events');
+    if st == num_behav_states
+        xlabel('Time wrt. state onset (s)');
+    end
     box off
     set(gca,'fontsize',12);
     title(state_labels{st});
@@ -262,7 +309,7 @@ for panel = 1:2
         plot(1:numel(y), y, 'color', behav_state_colors(st,:), 'LineWidth',1.5);
         hold on
     end
-    vline(onset_idx,'k--');
+    xline(onset_idx,'k--');
     xticks(1 : raster_fs : numel(t_ms));
     xticklabels(state_start:state_end-1);
     xlabel('Time wrt. state onset (s)');
@@ -270,7 +317,7 @@ for panel = 1:2
         ylabel('FR (sp/s)');
     else
         ylabel('FR (fold change)');
-        hline(1,'k--');
+        yline(1,'k--');
     end
     box off
     set(gca,'fontsize',12);
@@ -287,59 +334,11 @@ if ~isnan(ls_clu)
     hold on
 end
 draw_simplex();
-sgtitle(sprintf('unit %d - %s - LS = %0.2f, preferred state = %d', ...
-    unit_ids_sess{s}(clu), session_labels{s}, ls_clu, tuning_sess{s}(clu)));
+sgtitle(sprintf('Example unit - LS = %0.2f, preferred state = %d', ...
+    ls_clu, tuning_sess{s}(clu)));
 
-%% 5. Session simplex and LS distribution
-% Only responsive units are drawn: an unresponsive unit's simplex position is
-% a ratio of three baseline-level responses and carries no tuning information.
-
-figure('Color','w');
-
-subplot(1,2,1);
-is_resp = tuning_sess{s} > 0 & ~isnan(ls_sess{s});
-resp_idx_units = find(is_resp);
-for k = 1:numel(resp_idx_units)
-    i = resp_idx_units(k);
-    P = auc_fold_change_norm_sess{s}(i,:);
-    scatter3(P(1),P(2),P(3), 40, 'filled', ...
-        'MarkerFaceColor', CT_sparseness(round(ls_sess{s}(i)*10)+1,:), ...
-        'MarkerFaceAlpha',0.75,'MarkerEdgeColor','none');
-    hold on
-end
-draw_simplex();
-colormap(CT_sparseness);
-cb = colorbar('southoutside');
-cb.Ticks = [0 1];
-cb.TickLabels = {'0','1'};
-cb.Label.String = 'Lifetime sparseness';
-title(sprintf('%d responsive units', numel(resp_idx_units)));
-
-subplot(1,2,2);
-ls_resp = ls_sess{s}(is_resp);
-[counts, edges] = histcounts(ls_resp, 0:0.02:1);
-CT_hist = cbrewer('seq','YlOrRd',numel(edges),'pchip');
-percentages = counts*100/sum(counts);
-hold on
-% Drawn as horizontal bars so LS runs up the y axis, matching the colorbar
-% on the simplex panel next to it.
-for i = 1:numel(percentages)
-    rectangle('Position',[0, edges(i), percentages(i), edges(i+1)-edges(i)], ...
-        'FaceColor',CT_hist(i,:),'EdgeColor','none');
-end
-yline(mean(ls_resp),'k:','LineWidth',1.5);
-yline(prctile(ls_resp,75),'k--','LineWidth',1.5);
-ylim([0 1]);
-ylabel('Lifetime sparseness');
-xlabel('% of units');
-box off
-set(gca,'fontsize',12);
-title(sprintf('mean %0.2f, p75 %0.2f', mean(ls_resp), prctile(ls_resp,75)));
-
-sgtitle(sprintf('%s',session_labels{s}));
-
-%% 6. Save
-save_output = 0;%flip to 1 to save to local directory
+%% 5. Save
+save_output = 1;%flip to 0 to skip writing outputs to disk
 
 if save_output == 1
     ls_struct = struct;
@@ -391,17 +390,47 @@ for st = 1:n
         'k-','LineWidth',1.5);
 end
 
-tip_offset = 0.08;
-for st = 1:n
-    d   = (vert(st,:) - centroid)/norm(vert(st,:) - centroid);
-    pos = vert(st,:) + tip_offset*d;
-    text(pos(1),pos(2),pos(3), state_labels{st}, ...
-        'FontSize',12,'FontWeight','bold','HorizontalAlignment','center');
-end
-
 axis equal
 axis off
 view([1 1 1]);   % looks down the (1,1,1) diagonal, so the centroid sits at the
                  % centre of the drawn triangle and the three wedges are
                  % symmetric; view(135,45) is the other projection used
+
+% Vertex labels, placed after the view is set so that each one can be aligned
+% by where it actually falls on screen. Centering every label instead puts the
+% two lower ones half over the triangle and half over each other.
+ax      = gca;
+viewdir = ax.CameraTarget - ax.CameraPosition;
+viewdir = viewdir/norm(viewdir);
+rgt     = cross(viewdir, ax.CameraUpVector);
+rgt     = rgt/norm(rgt);
+upp     = cross(rgt, viewdir);           % re-orthogonalised: CameraUpVector
+upp     = upp/norm(upp);                 % need not be perpendicular to viewdir
+
+tip_offset = 0.10;
+for st = 1:n
+    d   = (vert(st,:) - centroid)/norm(vert(st,:) - centroid);
+    pos = vert(st,:) + tip_offset*d;
+
+    sx = dot(d, rgt);                    % where the label sits relative to
+    sy = dot(d, upp);                    % the vertex, in screen axes
+    if sx > 0.25
+        ha = 'left';
+    elseif sx < -0.25
+        ha = 'right';
+    else
+        ha = 'center';
+    end
+    if sy > 0.25
+        va = 'bottom';
+    elseif sy < -0.25
+        va = 'top';
+    else
+        va = 'middle';
+    end
+
+    text(pos(1),pos(2),pos(3), state_labels{st}, ...
+        'FontSize',12,'FontWeight','bold', ...
+        'HorizontalAlignment',ha,'VerticalAlignment',va);
+end
 end

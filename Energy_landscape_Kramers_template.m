@@ -16,8 +16,15 @@
 % dwell_sess
 %   1 x nSessions cell array. Each cell is a 1 x nStates cell array of raw
 %   episode durations in SECONDS for that session -- i.e. dwell_sess{k}{st} is
-%   a vector of every uninterrupted visit to state st during session k,
-%   restricting to episodes occurring during a matching behavior.
+%   a vector of every uninterrupted visit to state st during session k.
+%   Two restrictions apply:
+%   MATCHING BEHAVIOR. Only episodes of neural state X that occurred while
+%   the animal was also in behavior X. Kramers' law is about the escape time
+%   out of an attractor while the system is in it.
+%   FIXED WINDOW. Of those, only episodes starting within the first few
+%   (10 s) seconds of each matching behavior epoch. It fixes the stretch of behavior being
+%   sampled, so a condition whose bouts simply run longer cannot contribute
+%   extra late-in-bout episodes.
 %
 % sess_mouse_idx
 %   1 x nSessions vector of integer mouse indices into `mice`. 
@@ -51,8 +58,9 @@
 % ----------------------------------------------------------------------------
 % DEPENDENCIES
 % ----------------------------------------------------------------------------
-%   cbrewer                     - colormap helper (MATLAB File Exchange). Not
-%                                 redistributed.
+%   cbrewer                     - colormap helper (MATLAB File Exchange),
+%                                 bundled in utils/cbrewer and added to the
+%                                 path by this script. Nothing to install.
 %
 % No helper functions from utils/ are needed by this script.
 %
@@ -64,7 +72,18 @@ clear; clc; close all;
 %% 0. Configuration
 % Local directory that outputs from this script are written to (Section 6).
 
-save_dir = pwd;
+% Outputs are written to a demo_output/ folder beside this script, so repeated
+% runs do not scatter .mat files into whatever folder MATLAB happens to be in
+% (run() changes the working directory to the script's folder, pwd does not).
+script_dir = fileparts(mfilename('fullpath'));
+if isempty(script_dir) == 1
+    script_dir = pwd;   % running section-by-section from the editor
+end
+
+% cbrewer, used below for the colour tables, ships in utils/ next to this
+% script, so there is nothing to download or add to the path by hand.
+addpath(fullfile(script_dir,'utils','cbrewer'));
+save_dir = fullfile(script_dir,'demo_output');
 % save_dir = '<path to output folder>';
 
 %--- Kramers ---%
@@ -81,13 +100,9 @@ save_dir = pwd;
 D    = 1;
 tau0 = 1;   % s
 
-%--- Options for dwell time computation ---%
-%   1 = ALL EPISODES POOLED. Pool every episode that mouse contributed in the
-%       condition, take one median. 
-%   2 = SESSION MEDIANS. Median within each session (dwell distributions are right skewed),
-%   then mean across sessions.Each session counts once regardless of length.
-tau_mouse_source = 2;
-
+%--- Dwell time per mouse ---%
+% Using SESSION MEDIANS: the median within each session, because dwell
+% distributions are right skewed, then the mean across that mouse's sessions. 
 
 %--- Landscape geometry (imposed, not measured) ---%
 nG   = 150;    % grid points per axis
@@ -125,6 +140,17 @@ CT_high = [0.85 0.2 0.2];
 % state_labels   = temp.state_labels;
 % group_labels   = temp.group_labels;
 % mice           = temp.mice;
+
+% DEMO DATA. Runs out of the box on the records shipped in demo_data/.
+script_dir     = fileparts(mfilename('fullpath'));
+temp           = load(fullfile(script_dir,'demo_data','demo_dwell_times.mat'));
+dwell_sess     = temp.dwell_sess;
+sess_mouse_idx = temp.sess_mouse_idx;
+sess_group     = temp.sess_group;
+state_labels   = temp.state_labels;
+group_labels   = temp.group_labels;
+mice           = temp.mice;
+clear temp
 
 if exist('dwell_sess','var') == 0
     error('Supply dwell_sess, sess_mouse_idx, sess_group, state_labels, group_labels and mice in Section 1.');
@@ -173,18 +199,10 @@ for mi = 1:n_mice_all
             end
             n_epi_mouse(mi,st,cond) = numel(ep);
 
-            if tau_mouse_source == 1
-                if isempty(ep) == 0
-                    tau_mouse(mi,st,cond) = median(ep);
-                end
-            elseif tau_mouse_source == 2
-                % 'omitnan' drops sessions in which this state never occurred,
-                % rather than letting one empty session NaN out the whole mouse
-                if sum(isfinite(sess_med)) > 0
-                    tau_mouse(mi,st,cond) = mean(sess_med,'omitnan');
-                end
-            else
-                error('tau_mouse_source must be 1 or 2');
+            % 'omitnan' drops sessions in which this state never occurred,
+            % rather than letting one empty session NaN out the whole mouse
+            if sum(isfinite(sess_med)) > 0
+                tau_mouse(mi,st,cond) = mean(sess_med,'omitnan');
             end
         end
     end
@@ -310,10 +328,6 @@ for cond = 1:2
         'HandleVisibility','off');
     plot([s_M+xoff s_M+xoff], [0 U_(iR)], '-','Color',col,'LineWidth',1.2, ...
         'HandleVisibility','off');
-    errorbar(s_1d(iL), U_(iL), dU_grp_sem(idx_1d(1),cond), 'Color',col, ...
-        'LineWidth',1.2,'CapSize',6,'HandleVisibility','off');
-    errorbar(s_1d(iR), U_(iR), dU_grp_sem(idx_1d(2),cond), 'Color',col, ...
-        'LineWidth',1.2,'CapSize',6,'HandleVisibility','off');
 end
 
 text(s_F, ylim_1d(2)*0.5, state_labels{idx_1d(1)}, 'FontSize',11,'FontWeight','bold', ...
@@ -342,13 +356,19 @@ for cond = 1:2
         [~,iy] = min(abs(yv - att_pos(a,2)));
         plot3(att_pos(a,1), att_pos(a,2), U3_(iy,ix), ...
             'wo','MarkerSize',7,'MarkerFaceColor','w');
-        text(att_pos(a,1), att_pos(a,2), U3_(iy,ix) - abs(clim_grp(1))*0.07, ...
-            state_labels{a}, 'Color','w','FontSize',10,'FontWeight','bold', ...
-            'HorizontalAlignment','center');
+        % Float the label clear of the landscape, with a stem down to the
+        % well it belongs to. A label placed at the well bottom is hidden:
+        % at this elevation the near wall of the well draws over it.
+        z_label = abs(clim_grp(1))*0.30;
+        plot3([att_pos(a,1) att_pos(a,1)], [att_pos(a,2) att_pos(a,2)], ...
+            [U3_(iy,ix) z_label], ':', 'Color',[0.35 0.35 0.35],'LineWidth',0.8);
+        text(att_pos(a,1), att_pos(a,2), z_label, ...
+            state_labels{a}, 'Color','k','FontSize',11,'FontWeight','bold', ...
+            'HorizontalAlignment','center','VerticalAlignment','bottom');
     end
 
     view(-45,20);
-    zlim([clim_grp(1)*1.1  abs(clim_grp(1))*0.3]);
+    zlim([clim_grp(1)*1.1  abs(clim_grp(1))*0.45]);
     zlabel('U(x,y)','FontSize',9);
     set(gca,'FontSize',9,'XTickLabel',[],'YTickLabel',[]);
     box off;
@@ -358,16 +378,14 @@ for cond = 1:2
             1:n_states, 'UniformOutput', false), '  ')), 'FontSize',10);
 end
 
-if min(n_grp) == max(n_grp)
-    n_grp_str = sprintf('n = %d mice', n_grp(1));
-else
-    n_grp_str = sprintf('n = %d-%d mice', min(n_grp), max(n_grp));
-end
-sgtitle(sprintf('Group mean energy landscape, %s  |  \\DeltaU = %g*log(\\tau/%g s)', ...
-    n_grp_str, D, tau0), 'FontSize',11);
+% The per-state mouse counts are in the console summary above, where a state
+% contributed by fewer mice is visible, rather than collapsed into one range
+% in the title.
+sgtitle(sprintf('Group mean energy landscape  |  \\DeltaU = %g*log(\\tau/%g s)', ...
+    D, tau0), 'FontSize',11);
 
 %% 6. Save
-save_output = 0;%flip to 1 to save to local directory
+save_output = 1;%flip to 0 to skip writing outputs to disk
 
 if save_output == 1
     landscape_struct = struct;
@@ -376,7 +394,6 @@ if save_output == 1
     landscape_struct.group_labels     = group_labels;
     landscape_struct.D                = D;
     landscape_struct.tau0             = tau0;
-    landscape_struct.tau_mouse_source = tau_mouse_source;
     landscape_struct.tau_mouse        = tau_mouse;
     landscape_struct.n_epi_mouse      = n_epi_mouse;
     landscape_struct.dU_mouse         = dU_mouse;

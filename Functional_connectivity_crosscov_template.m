@@ -5,20 +5,58 @@
 %   binned spikes -> all-pairs cross-covariance -> 3-sigma significance
 %                 -> peak-lag inclusion gate -> adjacency matrix / node degree
 %                 -> graph visualization
-%                 -> two parallel readouts of it:
-%                      (a) Q4 vs Q1 connection probability by signal correlation
-%                      (b) within- vs between-ensemble connectivity
+%                 -> within- vs between-ensemble connectivity as a unit-wise chord plot
 %
 % Cross-covariance is computed for BOTH signs: pairs whose covariance exceeds
 % +3 sigma (co-activation) and pairs that fall below -3 sigma (anti-coactivation)
-% are both detected and labelled in Section 3. Everything downstream of
-% Section 4 is run here on the positive pairs only. The same sections can be re-run on the negative pairs by
+% are both detected and labelled in Section 4. Everything downstream of
+% Section 5 is run here on the positive pairs only. 
+% The same sections can be re-run on the negative pairs by
 % switching xcov_sign in Section 0 - the code paths are identical, only the
 % pair subset changes.
 %
 % ----------------------------------------------------------------------------
+% TWO WAYS TO RUN THIS
+% ----------------------------------------------------------------------------
+%
+%   run_all_pairs = 1   Compute from spike times. Needs spike_times_sess and
+%                       analysis_window_sess.
+%
+%   run_all_pairs = 0   Load finished adjacency matrices instead, via
+%                       adjacency_sess. Sections 3-5 are skipped. This is how
+%                       the bundled demo runs to illustrate graph and chord
+%                       plots
+%
+% Either way Section 2 computes the cross-covariance of ONE example pair from
+% its raw spike times, so the per-pair arithmetic that produces an edge is shown
+%
+% ----------------------------------------------------------------------------
 % INPUTS
 % ----------------------------------------------------------------------------
+% EXAMPLE PAIR (Section 2; always required)
+%
+% pair_spikes
+%   1 x 2 cell of spike-time vectors in seconds, on the recording clock.
+%
+% pair_window
+%   [t_start t_end] in seconds on the same clock.
+%
+% pair_unit_ids
+%   [1 x 2] cluster IDs. Annotation only.
+%
+% pair_sess_label
+%   char. Annotation only.
+%
+% POPULATION, when run_all_pairs = 0
+%
+% adjacency_sess
+%   1 x nSessions cell, each [nUnits x nUnits] symmetric and weighted by the
+%   peak covariance, zero where a pair is not connected. Must already have
+%   whatever lag and significance gates you intend - this script applies none
+%   of them to a matrix it did not build.
+%
+% POPULATION, when run_all_pairs = 1
+%
 % spike_times_sess
 %   1 x nSessions cell. Each cell is a 1 x nUnits cell of spike-time vectors
 %   in seconds on the recording clock (not aligned, not binned).
@@ -28,16 +66,11 @@
 %   clock, delimiting the epoch connectivity is computed over.
 %     - here: habituation, animal alone in the arena, no stimulus
 %     - same duration in every session being compared. The significance
-%       threshold in Section 3 shrinks as 1/sqrt(nBins), so a longer session is
-%       a more sensitive session. Section 2 enforces this by truncating
+%       threshold in Section 4 shrinks as 1/sqrt(nBins), so a longer session is
+%       a more sensitive session. Section 3 enforces this by truncating
 %       every window to analysis_dur.
 %
-% response_profile_sess
-%   1 x nSessions cell. For signal correlation: Each cell is [nUnits x nTimepoints] double: 
-%   each unit's mean response profile over the stimulus conditions being compared, with all
-%   conditions concatenated along the row.
-%     - here: smoothed, baseline-normalized PSTHs for the three social states,
-%       concatenated
+% POPULATION, either way
 %
 % ensemble_id_sess
 %   1 x nSessions cell of [nUnits x 1] numeric ensemble assignment per unit.
@@ -62,18 +95,16 @@
 % pair_sig              1 x nSessions cell, [nPairs x 1] +1 / -1 / 0
 % pair_strength         1 x nSessions cell, [nPairs x 1] signed peak covariance
 % pair_lag              1 x nSessions cell, [nPairs x 1] peak lag, ms
-% pair_sigcorr          1 x nSessions cell, [nPairs x 1] signal correlation
 % pair_included         1 x nSessions cell, [nPairs x 1] logical, passes Sec. 4
 % adjacency_sess        1 x nSessions cell, [nUnits x nUnits] weighted, symmetric
 % degree_norm_sess      1 x nSessions cell, [nUnits x 1] degree / (nUnits-1)
-% prob_conn_q14         [nSessions x 2] connection probability in Q1 and Q4
 % within_conn_prob      [nSessions x nEnsembles]
 % between_conn_prob     [nSessions x nEnsembles x nEnsembles]
 %
 % ----------------------------------------------------------------------------
 % DEPENDENCIES
 % ----------------------------------------------------------------------------
-%   Base MATLAB only (graph, degree, histcounts, smoothdata, prctile).
+%   Base MATLAB only (graph, degree, histcounts, smoothdata). No toolbox.
 %
 % MMA, Falkner Lab
 % ----------------------------------------------------------------------------
@@ -82,9 +113,26 @@ close all
 clearvars
 
 %% 0. Configuration
+% Random-number seed. The only random draw is the horizontal jitter used
+% to spread points in the swarm plot of Section 6, so the seed affects where
+% those points sit and nothing else. It is set here only so that repeated runs
+% produce an identical figure.
+rng(0,'twister');
 
-save_dir = pwd;
+% Outputs are written to a demo_output/ folder beside this script, so repeated
+% runs do not scatter .mat files into whatever folder MATLAB happens to be in
+% (run() changes the working directory to the script's folder, pwd does not).
+script_dir = fileparts(mfilename('fullpath'));
+if isempty(script_dir) == 1
+    script_dir = pwd;   % running section-by-section from the editor
+end
+save_dir = fullfile(script_dir,'demo_output');
 % save_dir = '<path to output folder>';
+
+% --- where the population connectivity comes from ---
+% 0 = load finished adjacency matrices; 1 = compute them from spike times.
+% See "TWO WAYS TO RUN THIS" in the header.
+run_all_pairs = 0;
 
 % --- binning and lag range ---
 bin_size    = 0.001;   % s; 1 ms bins, so a bin holds 0 or 1 spike for most units
@@ -95,21 +143,32 @@ analysis_dur = 600;    % s; every session truncated to this, see INPUTS
 smooth_bins = 4;       % gaussian smoothing of the covariance before peak picking
 n_sigma     = 3;       % threshold in SD of the rate-matched independent null
 
-% --- peak-lag inclusion gate (Section 4) ---
+% --- peak-lag inclusion gate (Section 5) ---
 lag_window_ms    = 5;  % |peak lag| must be <= this
 exclude_zero_lag = 1;  % and must not be exactly 0
 
-% --- which sign to carry downstream of Section 4 ---
+% --- which sign to carry downstream of Section 5 ---
 xcov_sign = 1;         % +1 = co-activated pairs; -1 = anti-coactivated pairs
+if xcov_sign > 0
+    xcov_label = '+ xcov';
+else
+    xcov_label = '- xcov';
+end
 
-% --- signal correlation quartiles (Section 7) ---
-sig_corr_pctiles = [25 75];   % Q1 = below the 25th, Q4 = above the 75th
 
 % --- figures ---
 example_sess = 1;
 n_example_pairs = 8;
 col_pos = [0.8500 0.3250 0.0980];
 col_neg = [0.0000 0.4470 0.7410];
+
+% --- example pair (Section 2) ---
+% Number of shuffles used to draw the null band. These are for display only:
+% the significance test is the analytic confidence limit, not the shuffles.
+% Shuffling destroys spike timing while keeping each train's spike count, so
+% the band shows what this pair's covariance looks like with the timing
+% relationship removed and nothing else changed.
+n_pair_shuffles = 50;
 
 %% 1. Load inputs
 % Replace with however your sorted spikes and tuning assignments are stored.
@@ -119,19 +178,54 @@ col_neg = [0.0000 0.4470 0.7410];
 % root          = '<path to data>';
 % subject_dir   = fullfile(root,'<subject folder>');
 % temp          = load(fullfile(subject_dir,'sessionwise_spikes_and_tuning.mat'));
-% spike_times_sess      = temp.spike_times_sess;
-% analysis_window_sess  = temp.analysis_window_sess;
-% response_profile_sess = temp.response_profile_sess;
+% spike_times_sess      = temp.spike_times_sess;       % run_all_pairs = 1 only
+% analysis_window_sess  = temp.analysis_window_sess;   % run_all_pairs = 1 only
+% adjacency_sess        = temp.adjacency_sess;         % run_all_pairs = 0 only
+% pair_spikes           = temp.pair_spikes;
+% pair_window           = temp.pair_window;
+% pair_unit_ids         = temp.pair_unit_ids;
+% pair_sess_label       = temp.pair_sess_label;
 % ensemble_id_sess      = temp.ensemble_id_sess;
 % unit_ids_sess         = temp.unit_ids_sess;
 % session_labels        = temp.session_labels;
 % ensemble_labels       = {'M-tuned','F-tuned','A-tuned'};
 
-if exist('spike_times_sess','var') == 0
+% --- bundled demo ---
+% One example pair as raw spike times, and two sessions as finished adjacency
+% matrices. The file stores the positive and negative matrices separately so
+% that xcov_sign can be switched without rebuilding anything; load(...) then
+% disp(demo_source) for what was packaged and how.
+temp = load(fullfile(script_dir,'demo_data','demo_connectivity.mat'));
+pair_spikes      = temp.pair_spikes;
+pair_window      = temp.pair_window;
+pair_unit_ids    = temp.pair_unit_ids;
+pair_sess_label  = temp.pair_sess_label;
+ensemble_id_sess = temp.ensemble_id_sess;
+unit_ids_sess    = temp.unit_ids_sess;
+session_labels   = temp.session_labels;
+ensemble_labels  = temp.ensemble_labels;
+if xcov_sign > 0
+    adjacency_sess = temp.adjacency_pos_sess;
+else
+    adjacency_sess = temp.adjacency_neg_sess;
+end
+clear temp
+
+if exist('pair_spikes','var') == 0
     error('Supply the inputs listed in the header in Section 1.');
 end
+if run_all_pairs == 1 && exist('spike_times_sess','var') == 0
+    error('run_all_pairs = 1 needs spike_times_sess; supply it or set the flag to 0.');
+end
+if run_all_pairs == 0 && exist('adjacency_sess','var') == 0
+    error('run_all_pairs = 0 needs adjacency_sess; supply it or set the flag to 1.');
+end
 
-n_sessions   = numel(spike_times_sess);
+if run_all_pairs == 1
+    n_sessions = numel(spike_times_sess);
+else
+    n_sessions = numel(adjacency_sess);
+end
 n_ensembles  = numel(ensemble_labels);
 max_lag_bins = round((max_lag_ms/1000)/bin_size);
 lag_axis_ms  = (-max_lag_bins:max_lag_bins)*bin_size*1000;
@@ -144,12 +238,147 @@ pair_sig      = cell(1,n_sessions);
 pair_strength = cell(1,n_sessions);
 pair_lag      = cell(1,n_sessions);
 pair_confid   = cell(1,n_sessions);
-pair_sigcorr  = cell(1,n_sessions);
 n_units_sess  = zeros(1,n_sessions);
+
+%% 2. One example pair, start to finish
+% The whole detection method on two units. Everything in Section 4 is 
+% this arithmetic applied to every pair at once
+
+a = histcounts(pair_spikes{1}, pair_window(1):bin_size:pair_window(2))';
+b = histcounts(pair_spikes{2}, pair_window(1):bin_size:pair_window(2))';
+D = numel(a);
+
+% xcorr returns C(k) = sum_n a(n+k)*b(n) for k = -max_lag_bins..+max_lag_bins.
+C_pair   = xcorr(a, b, max_lag_bins);
+Pa_pair  = sum(a)/D;
+Pb_pair  = sum(b)/D;
+Q_pair   = C_pair/D - Pa_pair*Pb_pair;       % the cross-covariance
+Q_pair_sm = smoothdata(Q_pair,'gaussian',smooth_bins);
+CL_pair  = n_sigma * sqrt((Pa_pair*Pb_pair)/D);
+
+[pk_pair, pk_col]   = max(Q_pair_sm);
+[tr_pair, tr_col]   = min(Q_pair_sm);
+pk_lag_pair = lag_axis_ms(pk_col);
+tr_lag_pair = lag_axis_ms(tr_col);
+
+% Shuffled null, for display. Permuting the bins of each train keeps its spike
+% count, and so keeps Pa, Pb and therefore the confidence limit, while
+% destroying when the spikes happened relative to each other.
+Q_shuf = zeros(n_pair_shuffles, n_lags);
+for sh = 1:n_pair_shuffles
+    as = a(randperm(D));
+    bs = b(randperm(D));
+    Q_shuf(sh,:) = smoothdata(xcorr(as,bs,max_lag_bins)/D - Pa_pair*Pb_pair, ...
+        'gaussian', smooth_bins);
+end
+
+% a window of the two spike trains where the coupling is visible for illustration
+spk_a = find(a > 0);
+spk_b = find(b > 0);
+
+% Positive peak lag means b leads and a follows (see the convention note in
+% Section 4), so pair each spike of the leader against the follower.
+if pk_lag_pair >= 0
+    lead_spk = spk_b;  foll_spk = spk_a;
+else
+    lead_spk = spk_a;  foll_spk = spk_b;
+end
+off_lo = abs(pk_lag_pair) - 1;
+off_hi = abs(pk_lag_pair) + 1;
+
+is_paired = false(size(lead_spk));
+for k = 1:numel(lead_spk)
+    is_paired(k) = any(foll_spk >= lead_spk(k)+off_lo & ...
+                       foll_spk <= lead_spk(k)+off_hi);
+end
+paired_spk = lead_spk(is_paired);
+
+show_ms   = 300;                       % width of the window to draw
+step_ms   = 50;                        % how finely to slide it
+best_score = -Inf;
+win_start  = 1;
+for s0 = 1:step_ms:(D - show_ms)
+    n_paired = nnz(paired_spk >= s0 & paired_spk < s0 + show_ms);
+    n_all    = nnz(spk_a >= s0 & spk_a < s0 + show_ms) + ...
+               nnz(spk_b >= s0 & spk_b < s0 + show_ms);
+    score = 10*n_paired - n_all;
+    if score > best_score
+        best_score = score;
+        win_start  = s0;
+    end
+end
+
+win_idx = win_start:(win_start + show_ms - 1);
+t_a = spk_a(spk_a >= win_idx(1) & spk_a <= win_idx(end)) - win_idx(1);
+t_b = spk_b(spk_b >= win_idx(1) & spk_b <= win_idx(end)) - win_idx(1);
+
+figure('Color','w','Position',[100 100 1250 430]);
+
+subplot(1,2,1);
+hold on
+for x = t_a(:)'
+    plot([x x], [ 0.15  1.0], '-', 'Color', col_pos, 'LineWidth', 1.4);
+end
+for x = t_b(:)'
+    plot([x x], [-1.0 -0.15], '-', 'Color', col_neg, 'LineWidth', 1.4);
+end
+ylim([-1.35 1.25]); xlim([0 show_ms]);
+yticks([-0.6 0.6]);
+yticklabels({sprintf('unit %d',pair_unit_ids(2)), sprintf('unit %d',pair_unit_ids(1))});
+xlabel('Time (ms)');
+title('Example window of spike trains');
+box off
+
+subplot(1,2,2);
+hold on
+h_sh = plot(lag_axis_ms, Q_shuf, '-', 'Color',[0.75 0.75 0.75]);
+h_q  = plot(lag_axis_ms, Q_pair_sm, '-', 'Color',col_pos, 'LineWidth',1.5);
+h_cl = plot(lag_axis_ms([1 end]),  CL_pair*[1 1], '--','Color',[0.2 0.2 0.2]);
+plot(lag_axis_ms([1 end]), -CL_pair*[1 1], '--','Color',[0.2 0.2 0.2]);
+xline(0,'r-');
+xlabel('Lag (ms)'); ylabel('Cross-covariance');
+legend([h_q h_cl h_sh(1)], ...
+    {'Cross-covariance',sprintf('%d sigma limit',n_sigma),'Shuffled'}, ...
+    'Box','off','Location','northwest');
+xlim(lag_axis_ms([1 end]));
+title(sprintf('Peak %.2g at %+d ms', pk_pair, pk_lag_pair));
+box off
+
+sgtitle('Example pair');
+
+% What the two gates make of this pair: significant by the covariance test, and
+% then whether its peak lag is short enough and not exactly zero.
+if pk_pair > CL_pair
+    pair_verdict = sprintf('co-activated (+%d sigma)', n_sigma);
+    pair_gate_lag = pk_lag_pair;
+elseif tr_pair < -CL_pair
+    pair_verdict = sprintf('anti-coactivated (-%d sigma)', n_sigma);
+    pair_gate_lag = tr_lag_pair;
+else
+    pair_verdict  = 'not significant';
+    pair_gate_lag = NaN;
+end
+if isnan(pair_gate_lag) == 0
+    if abs(pair_gate_lag) <= lag_window_ms && ...
+            (exclude_zero_lag == 0 || pair_gate_lag ~= 0)
+        pair_verdict = sprintf('%s, passes the lag gate', pair_verdict);
+    else
+        pair_verdict = sprintf('%s, REMOVED by the lag gate', pair_verdict);
+    end
+end
+
+fprintf(['example pair (units %d, %d, %s): %d and %d spikes over %.0f s\n' ...
+         '  peak %+.3g at %+d ms, trough %+.3g at %+d ms, %d-sigma limit %.3g\n' ...
+         '  -> %s\n'], ...
+    pair_unit_ids(1), pair_unit_ids(2), pair_sess_label, sum(a), sum(b), ...
+    pair_window(2)-pair_window(1), pk_pair, pk_lag_pair, tr_pair, tr_lag_pair, ...
+    n_sigma, CL_pair, pair_verdict);
+
+if run_all_pairs == 1
 
 for s = 1:n_sessions
 
-%% 2. Bin spikes over a duration-matched window
+%% 3. Bin spikes over a duration-matched window
 
 spikes = spike_times_sess{s};
 win    = analysis_window_sess{s};
@@ -158,7 +387,7 @@ n_units = numel(spikes);
 n_units_sess(s) = n_units;
 
 % Truncate rather than use the whole window, so every session contributes the
-% same number of bins and the Section 3 threshold is identically sensitive.
+% same number of bins and the Section 4 threshold is identically sensitive.
 t_start = win(1);
 t_end   = min(win(2), win(1) + analysis_dur);
 if (t_end - t_start) < analysis_dur
@@ -175,7 +404,7 @@ end
 
 N = size(S,2);   % number of bins
 
-%% 3. All-pairs cross-covariance and 3-sigma significance
+%% 4. All-pairs cross-covariance and 3-sigma significance
 % For a pair (a,b) of binned trains, with D = N bins:
 %
 %   C(k)  = sum_n a(n+k)*b(n)        raw coincidence count at lag k
@@ -226,8 +455,22 @@ xcov_sm = smoothdata(xcov_mat, 2, 'gaussian', smooth_bins);
 [peak_val,   peak_col]   = max(xcov_sm, [], 2);
 [trough_val, trough_col] = min(xcov_sm, [], 2);
 
-is_pos = peak_val   >  confid;
-is_neg = trough_val < -confid;
+% A correlogram can cross BOTH limits: a peak above +n_sigma somewhere and a
+% trough below -n_sigma somewhere else. A peak followed by a trough is
+% the ordinary signature of an excitatory interaction: once the follower has
+% been driven to spike it is refractory and then hyperpolarized, so it fires
+% below its own baseline for some milliseconds afterwards, and any disynaptic
+% feedback inhibition lands in the same place. Excitation that leaves a trough
+% behind it is expected.
+% The converse is not a common motif. If one unit mainly
+% suppresses the other, there is no reason for the suppressed unit to then
+% drive the first one above baseline.
+
+crosses_pos = peak_val   >  confid;
+crosses_neg = trough_val < -confid;
+
+is_pos = crosses_pos;                        % both crossed -> co-activated
+is_neg = crosses_neg & crosses_pos == 0;     % only an unopposed trough
 
 sig_s      = zeros(n_pairs,1);
 strength_s = zeros(n_pairs,1);
@@ -237,7 +480,7 @@ sig_s(is_neg)      = -1;
 strength_s(is_neg) = trough_val(is_neg);
 lag_s(is_neg)      = lag_axis_ms(trough_col(is_neg));
 
-sig_s(is_pos)      = 1;                         
+sig_s(is_pos)      = 1;
 strength_s(is_pos) = peak_val(is_pos);
 lag_s(is_pos)      = lag_axis_ms(peak_col(is_pos));
 
@@ -252,16 +495,6 @@ pair_strength{s} = strength_s;
 pair_lag{s}      = lag_s;
 pair_confid{s}   = confid;
 
-%% 4. Signal correlation per pair
-% How similarly the two units are tuned, independent of their spike timing:
-% the correlation of their response profiles across stimulus conditions.
-
-resp = response_profile_sess{s};
-R    = corrcoef(resp');                          % [nUnits x nUnits]
-pair_sigcorr{s} = R(lin_pos);
-
-fprintf('%s: %d units, %d pairs | %d pos, %d neg at %d sigma\n', ...
-    session_labels{s}, n_units, n_pairs, nnz(is_pos), nnz(is_neg), n_sigma);
 
 end
 
@@ -271,7 +504,7 @@ end
 % exclude_zero_lag: a peak at exactly 0 ms is the signature of shared input,
 % not of a transmission delay between the pair. It is also where every artifact
 % that hits both units simultaneously lands - movement, electrical noise, and
-% in particular spike-sorting crosstalk. Dropping lag 0 also removes real shared-input pairs;
+% spike-sorting crosstalk. Dropping lag 0 also removes real shared-input pairs;
 %
 % lag_window_ms: short-latency interactions appear within a few ms.
 
@@ -327,72 +560,158 @@ box off
 
 subplot(1,3,3);
 plot(1:n_sessions, cellfun(@nnz,pair_included), 'o-','Color',col_pos,'LineWidth',1.5);
-xticks(1:n_sessions); xticklabels(session_labels); xtickangle(45);
+xticks(1:n_sessions); xticklabels(session_labels);
+xlim([0.5 n_sessions+0.5]);
 ylabel('Included pairs');
 title('Included pairs per session');
 box off
 
+end   % run_all_pairs == 1
+
 %% 6. Adjacency matrix, node degree and graph visualization
 % The adjacency matrix is symmetric and weighted by the peak covariance. Degree
 % is the number of distinct partners; normalized by (nUnits - 1)
+%
+% With run_all_pairs = 0 the matrix is taken as given and only the degrees are
+% derived from it.
 
-adjacency_sess   = cell(1,n_sessions);
 degree_sess      = cell(1,n_sessions);
 degree_norm_sess = cell(1,n_sessions);
 
-for s = 1:n_sessions
-    n_units = n_units_sess(s);
-    A   = zeros(n_units);
-    inc = find(pair_included{s});
-    for k = 1:numel(inc)
-        i1 = pair_clu1{s}(inc(k));
-        i2 = pair_clu2{s}(inc(k));
-        A(i1,i2) = pair_strength{s}(inc(k));
-        A(i2,i1) = pair_strength{s}(inc(k));
+if run_all_pairs == 1
+    adjacency_sess = cell(1,n_sessions);
+    for s = 1:n_sessions
+        n_units = n_units_sess(s);
+        A   = zeros(n_units);
+        inc = find(pair_included{s});
+        for k = 1:numel(inc)
+            i1 = pair_clu1{s}(inc(k));
+            i2 = pair_clu2{s}(inc(k));
+            A(i1,i2) = pair_strength{s}(inc(k));
+            A(i2,i1) = pair_strength{s}(inc(k));
+        end
+        adjacency_sess{s} = A;
     end
-    adjacency_sess{s} = A;
+else
+    pair_included = cell(1,n_sessions);
+    for s = 1:n_sessions
+        A = adjacency_sess{s};
+        if size(A,1) ~= size(A,2)
+            error('adjacency_sess{%d} is %dx%d; it must be square.', ...
+                s, size(A,1), size(A,2));
+        end
+        if isequal(A, A') == 0
+            error('adjacency_sess{%d} is not symmetric.', s);
+        end
+        n_units_sess(s) = size(A,1);
+        [i_idx, j_idx] = find(triu(A ~= 0, 1));
+        pair_clu1{s}     = i_idx;
+        pair_clu2{s}     = j_idx;
+        pair_strength{s} = A(sub2ind(size(A), i_idx, j_idx));
+        pair_included{s} = true(numel(i_idx),1);
+    end
+end
 
-    G = graph(A,'upper');
+for s = 1:n_sessions
+    if numel(ensemble_id_sess{s}) ~= n_units_sess(s)
+        error('session %d: %d ensemble ids for %d units.', ...
+            s, numel(ensemble_id_sess{s}), n_units_sess(s));
+    end
+    G = graph(abs(adjacency_sess{s}),'upper');
     degree_sess{s}      = degree(G);
     degree_norm_sess{s} = degree_sess{s}/(numnodes(G)-1);
 end
 
-% --- force-layout graph, nodes coloured by ensemble and sized by degree ---
-ens_colors = lines(n_ensembles);
+% Ensemble colours, used by the chord plot in Section 8. 
+if n_ensembles <= 3
+    ens_colors = [0.258824 0.572549 0.776471      % 1
+                  0.866667 0.203922 0.592157      % 2
+                  0.254902 0.670588 0.364706];    % 3
+    ens_colors = ens_colors(1:n_ensembles,:);
+else
+    ens_colors = lines(n_ensembles);
+end
+col_untuned = [0.5 0.5 0.5];
 
-figure('Color','w','Position',[100 100 1800 450]);
+node_face_alpha = 0.8;
+
+% Colour limit for the degree map. Fixed rather than per-panel, for the same
+% reason the marker-size reference below is: a node of a given degree has to be
+% the same colour in every session
+degree_clim = [0 0.15];
+
+% Marker size maps normalized degree onto [4 8], saturating at
+% degree_ref_for_size. The reference is a FIXED number rather than each
+% panel's own maximum, so a node of a given degree is the same size in every
+% session
+marker_size_range   = [4 8];
+degree_ref_for_size = 0.25;
+
+% --- force-layout graph, nodes coloured and sized by degree ---
+
+figure('Color','w','Position',[100 100 min(1700, 560*n_sessions) 500]);
 for s = 1:n_sessions
-    subplot(1,n_sessions,s);
+    ax = subplot(1,n_sessions,s);
+    hold(ax,'on');
 
     A    = abs(adjacency_sess{s});
-    G    = graph(A,'upper');
-    ens  = ensemble_id_sess{s};
     deg  = degree_sess{s};
+    degn = degree_norm_sess{s};
 
-    node_col = repmat([0.6 0.6 0.6], numnodes(G), 1);
-    for e = 1:n_ensembles
-        node_col(ens == e,:) = repmat(ens_colors(e,:), nnz(ens == e), 1);
+    G = graph(A,'upper');
+
+    m_lo = marker_size_range(1);
+    m_hi = marker_size_range(2);
+    marker_size = m_lo + (m_hi-m_lo)*(degn/degree_ref_for_size);
+    marker_size = min(max(marker_size, m_lo), m_hi);
+
+    p = plot(G,'Layout','force');
+    p.NodeLabel  = {};
+    p.NodeColor  = 'none';        % nodes are redrawn as a scatter overlay below
+    p.MarkerSize = marker_size;
+    p.EdgeColor  = [0.5 0.5 0.5];
+    p.EdgeAlpha  = 0.6;
+    if numedges(G) > 0
+        p.LineWidth = rescale(G.Edges.Weight, 0.5, 3);
     end
 
-    wts = G.Edges.Weight;
-
-    p = plot(G,'Layout','force','WeightEffect','inverse');
-    p.NodeColor = node_col;
-    p.NodeLabel = {};
-    p.EdgeAlpha = 0.25;
-    if max(deg) > 0
-        p.MarkerSize = 2 + 6*(deg/max(deg));
-    else
-        p.MarkerSize = 2;
+    % Isolated units have no edge to be pulled by, so a force layout cannot
+    % place them. Scattering them in a ring around the network
+    % but the location of the isolated nodes has no significance
+    connected = find(deg > 0);
+    isolated  = find(deg == 0);
+    if isempty(connected) == 1
+        warning('%s: no connected units; leaving the layout untouched.', ...
+            session_labels{s});
+    elseif isempty(isolated) == 0
+        x_lim = [min(p.XData(connected)) max(p.XData(connected))];
+        y_lim = [min(p.YData(connected)) max(p.YData(connected))];
+        rX    = diff(x_lim)*0.6;
+        rY    = diff(y_lim)*0.6;
+        th_r  = rand(1,numel(isolated))*2*pi;
+        r_r   = 1 + rand(1,numel(isolated))*0.25;   % 1x to 1.25x the radius
+        p.XData(isolated) = mean(x_lim) + rX*r_r.*cos(th_r);
+        p.YData(isolated) = mean(y_lim) + rY*r_r.*sin(th_r);
     end
-    if isempty(wts) == 0
-        p.LineWidth = 0.5 + 2*(wts/max(wts));
+
+    % Nodes, redrawn as scatter so they can be transparent and edgeless, which
+    % GraphPlot markers cannot be. 
+    [~, draw_order] = sort(degn(:),'ascend');
+    scatter(ax, p.XData(draw_order), p.YData(draw_order), ...
+        marker_size(draw_order).^2, degn(draw_order), 'filled', ...
+        'MarkerFaceAlpha', node_face_alpha, 'MarkerEdgeColor','none');
+
+    colormap(ax, hot);
+    clim(ax, degree_clim);
+    if s == n_sessions
+        cb = colorbar(ax);
+        cb.Label.String = 'Normalized node degree';
     end
 
-    axis off
-    title(sprintf('%s\n%d/%d units connected', session_labels{s}, nnz(deg > 0), numel(deg)));
+    axis(ax,'equal'); axis(ax,'off');
+    title(ax, session_labels{s});
 end
-sgtitle(sprintf('Functional connectivity graphs (xcov sign %+d)',xcov_sign));
+sgtitle(sprintf('Functional connectivity graphs (%s)',xcov_label));
 
 % --- normalized degree per session ---
 figure('Color','w','Position',[100 100 600 400]);
@@ -403,66 +722,14 @@ for s = 1:n_sessions
     scatter(swarm_x, d, 8, [0.7 0.7 0.7], 'filled', 'MarkerFaceAlpha',0.5);
     plot(s + [-0.25 0.25], [mean(d) mean(d)], '-','Color',col_pos,'LineWidth',2);
 end
-xticks(1:n_sessions); xticklabels(session_labels); xtickangle(45);
+xticks(1:n_sessions); xticklabels(session_labels);
+xlim([0.5 n_sessions+0.5]);
 ylabel('Normalized node degree');
 title('Degree centrality per session');
 box off
 
-%% 7. Connection probability by signal-correlation quartile (Q4 vs Q1)
-% Do similarly tuned pairs connect more often than dissimilarly tuned ones?
-%
-% The quartile thresholds are computed ONCE on the signal correlations pooled
-% across every session, not per session. Pooled thresholds hold the bins fixed so that the only
-% thing varying across sessions is which pairs fall in them.
-
-sigcorr_pooled = vertcat(pair_sigcorr{:});
-q1_thresh = prctile(sigcorr_pooled, sig_corr_pctiles(1));
-q4_thresh = prctile(sigcorr_pooled, sig_corr_pctiles(2));
-
-prob_conn_q14 = nan(n_sessions,2);   % cols: Q1, Q4
-for s = 1:n_sessions
-    sc    = pair_sigcorr{s};
-    in_q1 = sc <= q1_thresh;
-    in_q4 = sc >= q4_thresh;
-    if nnz(in_q1) > 0
-        prob_conn_q14(s,1) = mean(pair_included{s}(in_q1));
-    end
-    if nnz(in_q4) > 0
-        prob_conn_q14(s,2) = mean(pair_included{s}(in_q4));
-    end
-end
-
-figure('Color','w','Position',[100 100 1100 400]);
-
-subplot(1,3,1);
-histogram(sigcorr_pooled, 50, 'FaceColor',[0.6 0.6 0.6],'EdgeColor','none');
-xline(q1_thresh,'k--'); xline(q4_thresh,'k--');
-xlabel('Signal correlation'); ylabel('Pairs');
-title(sprintf('Pooled quartile cuts: %.2f / %.2f',q1_thresh,q4_thresh));
-box off
-
-subplot(1,3,2);
-hold on
-plot(1:n_sessions, prob_conn_q14(:,1),'o-','Color',[0.4 0.4 0.4],'LineWidth',1.5);
-plot(1:n_sessions, prob_conn_q14(:,2),'o-','Color',[0.1 0.6 0.1],'LineWidth',1.5);
-xticks(1:n_sessions); xticklabels(session_labels); xtickangle(45);
-ylabel('Connection probability');
-legend({'Q1 (dissimilar)','Q4 (similar)'},'Box','off','Location','best');
-title('Connection probability by quartile');
-box off
-
-subplot(1,3,3);
-q_diff = prob_conn_q14(:,2) - prob_conn_q14(:,1);
-bar(1:n_sessions, q_diff, 'FaceColor',col_pos,'EdgeColor','none');
-yline(0,'k-');
-xticks(1:n_sessions); xticklabels(session_labels); xtickangle(45);
-ylabel('Q4 - Q1 connection probability');
-title('Excess connectivity among similarly tuned pairs');
-box off
-
-%% 8. Within- vs between-ensemble connectivity
-% The parallel readout to Section 7: instead of binning pairs by a continuous
-% tuning-similarity measure, group units by their discrete ensemble label and
+%% 7. Within- vs between-ensemble connectivity
+% Group units by their discrete ensemble label and
 % ask whether pairs inside an ensemble connect differently from pairs across
 % ensembles.
 %
@@ -526,105 +793,182 @@ figure('Color','w','Position',[100 100 600 400]);
 hold on
 plot(1:n_sessions, mean_within, 'o-','Color',[0.2 0.4 0.8],'LineWidth',1.5);
 plot(1:n_sessions, mean_between,'o-','Color',[0.6 0.6 0.6],'LineWidth',1.5);
-xticks(1:n_sessions); xticklabels(session_labels); xtickangle(45);
+xticks(1:n_sessions); xticklabels(session_labels);
+xlim([0.5 n_sessions+0.5]);
+yl_all = [mean_within; mean_between];
+yl_pad = max(yl_all) - min(yl_all);
+ylim([min(yl_all) - 0.15*yl_pad, max(yl_all) + 0.35*yl_pad]);
 ylabel('Connection probability');
-legend({'within-ensemble','between-ensemble'},'Box','off','Location','best');
+legend({'within-ensemble','between-ensemble'},'Box','off','Location','northeast');
 title('Within- vs between-ensemble connectivity');
 box off
 
-%% 9. Unit-wise chord plot
-% One node per unit on the circle and one chord per included pair. Chords are
-% unweighted: every significant pair is drawn with the same line width.
+%% 8. Unit-wise chord plot
+% One node per unit on the circle and one chord per included pair, drawn with a
+% line width that grows with the strength of the connection.
 %
 % Units are ordered around the circle by ensemble, so each ensemble occupies a
-% contiguous arc;
+% contiguous arc, with a small angular gap between arcs so the groups read as
+% groups without needing anything drawn around them. Untuned units are left out.
 
-bow   = 0.25;   % bezier control point, as a fraction of the chord midpoint:
-                % 0 pulls every chord through the centre, 1 makes them straight
-t_bez = linspace(0,1,30);
+% Bezier control point for each chord, as a fraction of the SUM of its two
+% endpoints - so 0.5 is the midpoint and the chord is a straight line, and
+% smaller values bow it inward toward the centre. At 0.35 the bow is gentle:
+% enough to separate chords that share an endpoint, not so much that every
+% chord dives through the middle and the figure becomes a knot.
+chord_bow = 0.35;
+gap_angle = 0.12;   % radians of blank arc between one ensemble and the next
+t_bez     = linspace(0,1,40);
 
-figure('Color','w','Position',[100 100 1800 400]);
+% Line width runs over [0.3 2.5] against the strongest connection in the
+% session. Normalizing per session rather than across them keeps the weakest
+% and strongest chord of each panel at the same two widths, so what the widths
+% show is the spread within a session, not its overall level 
+lw_range = [0.3 2.5];
+
+% Chord opacity. Within-ensemble chords are drawn solid, which is how they
+% come out in the figure this one follows.
+
+alpha_within  = 1;
+alpha_between = 0.12;
+
+figure('Color','w','Position',[100 100 min(1700, 560*n_sessions) 460]);
 for s = 1:n_sessions
     ax = subplot(1,n_sessions,s);
     hold(ax,'on');
 
-    n_units = n_units_sess(s);
-    ens     = ensemble_id_sess{s};
+    ens_full = ensemble_id_sess{s};
+    tuned    = find(ens_full > 0);
+    ens      = ens_full(tuned);
+    n_units  = numel(tuned);
 
-    % unit index -> slot on the circle, grouped by ensemble, clockwise from top
-    sort_key = ens(:);
-    sort_key(sort_key == 0) = n_ensembles + 1;
-    [~, node_order] = sort(sort_key);
-    slot = zeros(n_units,1);
-    slot(node_order) = 1:n_units;
+    % position in the full unit list -> position among the tuned ones, 0 if the
+    % unit is untuned and therefore not drawn
+    to_tuned        = zeros(numel(ens_full),1);
+    to_tuned(tuned) = 1:n_units;
 
-    th = pi/2 - 2*pi*(0:n_units-1)/n_units;
-    ux = cos(th(slot))';
-    uy = sin(th(slot))';
+    if n_units == 0
+        axis(ax,'equal'); axis(ax,'off');
+        title(ax, sprintf('%s\nno tuned units', session_labels{s}));
+        continue
+    end
 
-    inc = find(pair_included{s});
-    for k = 1:numel(inc)
-        i1 = pair_clu1{s}(inc(k));
-        i2 = pair_clu2{s}(inc(k));
+    % Angular position per unit: ensembles in order clockwise from the top,
+    % equal arc per unit, and a fixed gap after each ensemble. The gaps come
+    % out of the circle, so the units share whatever is left.
+    [ens_sorted, node_order] = sort(ens(:));
+    grp_present = unique(ens_sorted);
+    n_grps      = numel(grp_present);
 
-        if ens(i1) == ens(i2) && ens(i1) > 0
-            chord_col = ens_colors(ens(i1),:);
-        else
-            chord_col = [0.6 0.6 0.6];
+    arc_per_unit = (2*pi - n_grps*gap_angle)/n_units;
+    th_sorted    = zeros(n_units,1);
+    cur_ang      = pi/2;
+    for gi = 1:n_grps
+        idx_g = find(ens_sorted == grp_present(gi));
+        for k = 1:numel(idx_g)
+            th_sorted(idx_g(k)) = cur_ang;
+            cur_ang = cur_ang - arc_per_unit;
         end
+        cur_ang = cur_ang - gap_angle;
+    end
 
-        cpx = bow*(ux(i1) + ux(i2))/2;
-        cpy = bow*(uy(i1) + uy(i2))/2;
+    % back from sorted order to the unit's own index
+    th = zeros(n_units,1);
+    th(node_order) = th_sorted;
+    ux = cos(th);
+    uy = sin(th);
+
+    inc    = find(pair_included{s});
+    i1_all = to_tuned(pair_clu1{s}(inc));
+    i2_all = to_tuned(pair_clu2{s}(inc));
+    w_all  = abs(pair_strength{s}(inc));
+    keep   = i1_all > 0 & i2_all > 0;
+    i1_all = i1_all(keep);
+    i2_all = i2_all(keep);
+    w_all  = w_all(keep);
+
+    is_within  = ens(i1_all) == ens(i2_all);
+    draw_order = [find(~is_within); find(is_within)];
+
+    w_max = max([w_all; eps]);
+
+    for k = draw_order(:)'
+        i1 = i1_all(k);
+        i2 = i2_all(k);
+
+        if is_within(k) == 1
+            chord_col   = ens_colors(ens(i1),:);
+            chord_alpha = alpha_within;
+        else
+            chord_col   = [0.65 0.65 0.65];
+            chord_alpha = alpha_between;
+        end
+        lw = lw_range(1) + diff(lw_range)*(w_all(k)/w_max);
+
+        cpx = chord_bow*(ux(i1) + ux(i2));
+        cpy = chord_bow*(uy(i1) + uy(i2));
         bx  = (1-t_bez).^2*ux(i1) + 2*(1-t_bez).*t_bez*cpx + t_bez.^2*ux(i2);
         by  = (1-t_bez).^2*uy(i1) + 2*(1-t_bez).*t_bez*cpy + t_bez.^2*uy(i2);
 
+        % patch rather than plot: an RGBA colour passed to plot is silently
+        % truncated to RGB in some releases, which would draw every chord
+        % opaque and bury the figure under the between-ensemble ones.
         patch(ax,'XData',bx,'YData',by,'FaceColor','none', ...
-            'EdgeColor',chord_col,'EdgeAlpha',0.35,'LineWidth',0.5);
+            'EdgeColor',chord_col,'EdgeAlpha',chord_alpha,'LineWidth',lw);
     end
 
     % nodes
-    node_col = repmat([0.6 0.6 0.6], n_units, 1);
+    node_col = zeros(n_units,3);
     for e = 1:n_ensembles
         node_col(ens == e,:) = repmat(ens_colors(e,:), nnz(ens == e), 1);
     end
-    scatter(ax, ux, uy, 18, node_col, 'filled');
+    scatter(ax, ux, uy, 16, node_col, 'filled', 'MarkerEdgeColor','none');
 
     % ensemble labels at the angular centre of each arc
     for e = 1:n_ensembles
         if nnz(ens == e) == 0
             continue
         end
-        th_e = mean(th(slot(ens == e)));
-        text(ax, 1.25*cos(th_e), 1.25*sin(th_e), ensemble_labels{e}, ...
+        th_e = mean(th(ens == e));
+        text(ax, 1.22*cos(th_e), 1.22*sin(th_e), ensemble_labels{e}, ...
             'HorizontalAlignment','center','FontSize',9,'Color',ens_colors(e,:));
     end
 
     axis(ax,'equal'); axis(ax,'off');
-    xlim(ax,[-1.4 1.4]); ylim(ax,[-1.4 1.4]);
-    title(ax, sprintf('%s\n%d units, %d pairs', session_labels{s}, ...
-        n_units, numel(inc)));
+    xlim(ax,[-1.35 1.35]); ylim(ax,[-1.35 1.35]);
+    title(ax, session_labels{s});
 end
-sgtitle(sprintf('Unit-wise connectivity chord plots (xcov sign %+d)',xcov_sign));
+sgtitle(sprintf('Unit-wise connectivity chord plots (%s)',xcov_label));
 
-%% 10. Save
-save_output = 0;%flip to 1 to save to local directory
+%% 9. Save
+save_output = 1;%flip to 1 to save to local directory
 
 if save_output == 1
     fc_struct = struct;
+
+    % The example pair, which both paths produce.
+    fc_struct.pair_unit_ids     = pair_unit_ids;
+    fc_struct.pair_xcov_example = Q_pair;
+    fc_struct.pair_confid_example = CL_pair;
+    fc_struct.pair_peak_lag_ms  = pk_lag_pair;
+
+    % Pair tables exist in full only on the all-pairs path. With a loaded
+    % adjacency matrix the only pairs known are the connected ones, recovered
+    % from the matrix in Section 6, so the fields that describe rejected pairs
+    % are left out rather than saved half-empty.
+    fc_struct.run_all_pairs     = run_all_pairs;
     fc_struct.pair_clu1         = pair_clu1;
     fc_struct.pair_clu2         = pair_clu2;
-    fc_struct.pair_sig          = pair_sig;
     fc_struct.pair_strength     = pair_strength;
-    fc_struct.pair_lag          = pair_lag;
-    fc_struct.pair_confid       = pair_confid;
-    fc_struct.pair_sigcorr      = pair_sigcorr;
     fc_struct.pair_included     = pair_included;
+    if run_all_pairs == 1
+        fc_struct.pair_sig      = pair_sig;
+        fc_struct.pair_lag      = pair_lag;
+        fc_struct.pair_confid   = pair_confid;
+    end
     fc_struct.adjacency_sess    = adjacency_sess;
     fc_struct.degree_sess       = degree_sess;
     fc_struct.degree_norm_sess  = degree_norm_sess;
-    fc_struct.prob_conn_q14     = prob_conn_q14;
-    fc_struct.q1_thresh         = q1_thresh;
-    fc_struct.q4_thresh         = q4_thresh;
     fc_struct.within_conn_prob  = within_conn_prob;
     fc_struct.between_conn_prob = between_conn_prob;
     fc_struct.session_labels    = session_labels;
@@ -639,7 +983,6 @@ if save_output == 1
     fc_struct.lag_window_ms    = lag_window_ms;
     fc_struct.exclude_zero_lag = exclude_zero_lag;
     fc_struct.xcov_sign        = xcov_sign;
-    fc_struct.sig_corr_pctiles = sig_corr_pctiles;
 
     if exist(save_dir,'dir') == 0
         mkdir(save_dir);

@@ -7,9 +7,7 @@
 %                -> fit window onset (past the refractory dip and rebound)
 %                -> single exponential, and a mixture of up to 4 exponentials
 %                -> reject degenerate / runaway fits -> R^2 >= 0.5 inclusion
-%
-% Method follows Shi et al. 2025, "Brain-wide organization of intrinsic
-% timescales at single-neuron resolution" 
+% 
 %
 % ----------------------------------------------------------------------------
 % INPUTS
@@ -61,7 +59,14 @@ clearvars
 
 %% 0. Configuration
 
-save_dir = pwd;
+% Outputs are written to a demo_output/ folder beside this script, so repeated
+% runs do not scatter .mat files into whatever folder MATLAB happens to be in
+% (run() changes the working directory to the script's folder, pwd does not).
+script_dir = fileparts(mfilename('fullpath'));
+if isempty(script_dir) == 1
+    script_dir = pwd;   % running section-by-section from the editor
+end
+save_dir = fullfile(script_dir,'demo_output');
 % save_dir = '<path to output folder>';
 
 % --- binning and lag axis ---
@@ -73,8 +78,8 @@ max_lag_sec = 5;       % s; fit only out to 5 s lag. Beyond this the AC is
 
 % --- fit window onset ---
 % The fit must not start at lag 0. The refractory period plus shot noise
-% produce a dip and then a rebound immediately after lag 0, so the AC RISES
-% over the first few lags. The model is a sum of positive decaying
+% produce a dip and then a rebound immediately after lag 0, so the AC could
+% rise after the first few lags. The model is a sum of positive decaying
 % exponentials and is monotonically decreasing by construction, so feeding it
 % that rising segment guarantees a bad fit. Onset is found in two stages:
 %   1) dip   = first local minimum within refractory_search_sec of lag 0
@@ -103,6 +108,9 @@ max_valid_tau_eff = 100;       % s; above this the mixture has run away
 % --- inclusion ---
 r2_thresh = 0.5;   % each fit is kept only if its OWN R^2 clears this
 
+% --- which units the figure shows ---
+r2_plot_thresh = 0.75;
+
 % --- figures ---
 example_sess  = 1;
 n_example     = 20;   % units shown in the example-fit panel
@@ -110,11 +118,22 @@ col_single    = [0.8500 0.3250 0.0980];   % orange
 col_multi     = [0.4940 0.1840 0.5560];   % purple
 
 %% 1. Load inputs
-% Replace with however your spike times are stored. The commented block shows
-% the layout this study used: one master struct per recording day, and a
-% separately saved habituation camera start/end used to locate the
-% spontaneous epoch.
+% Demo input: one session's spontaneous epoch, shipped in demo_data/ beside
+% this script. Replace this load with your own data in the shape described
+% under INPUTS above.
+%
+temp = load(fullfile(script_dir,'demo_data','demo_spiketimes.mat'));
 
+spike_times_sess  = temp.spike_times_sess;
+spont_window_sess = temp.spont_window_sess;
+unit_ids_sess     = temp.unit_ids_sess;
+session_labels    = temp.session_labels;
+clear temp
+
+% The commented block shows the layout this study used: one master struct per
+% recording day, and a separately saved habituation camera start/end used to
+% locate the spontaneous epoch.
+%
 % root  = '<path to data>';
 % temp  = load(fullfile(root,'<date>','master_struct_units_<date>.mat'));
 % units = temp.master_struct.units;
@@ -172,10 +191,6 @@ mean_rate = mean(spikes_binned,2)/bin_size;
 %     mu1(j) = mean(A(1:N-j))    leading-segment mean, depends on lag
 %     mu2(j) = mean(A(1+j:N))    lagging-segment mean, depends on lag
 %     sigma2 = population variance of the FULL trace, fixed across lags
-%
-% The per-lag windowed means are the point: they reduce the edge bias that a
-% single global mean would leave at long lags, where the two segments overlap
-% less and less.
 %
 % Done directly this is O(N*max_lag) per unit. Expanding the product,
 %     sum((x1-mu1).*(x2-mu2)) = sum(x1.*x2) - (N-j)*mu1(j)*mu2(j)
@@ -409,24 +424,32 @@ s = example_sess;
 incl_single = ~isnan(tau_single_sess{s}) & r2_single_sess{s} >= r2_thresh;
 incl_multi  = ~isnan(tau_eff_sess{s})    & r2_multi_sess{s}  >= r2_thresh;
 
-tau_incl     = tau_single_sess{s}(incl_single);
-tau_eff_incl = tau_eff_sess{s}(incl_multi);
-
 fprintf('%s: %d/%d units pass R^2 >= %.2f (single), %d/%d (mixture)\n', ...
     session_labels{s}, nnz(incl_single), numel(incl_single), r2_thresh, ...
     nnz(incl_multi), numel(incl_multi));
 
 % --- example fits, data and both models, log y ---
-example_clus = find(incl_single, n_example);
+plot_pool    = ~isnan(tau_eff_sess{s}) & r2_multi_sess{s} >= r2_plot_thresh;
+example_clus = find(plot_pool, n_example);
+fprintf('%s: %d units with mixture R^2 >= %.2f; showing %d\n', ...
+    session_labels{s}, nnz(plot_pool), r2_plot_thresh, numel(example_clus));
 
-figure('Color','w','Position',[100 100 1800 1200]);
+% A log y axis silently drops non-positive points and warns once per line.
+% At long lags the autocorrelation of a low-rate unit does dip below zero, so
+% that warning fires for most of the 20 panels but reports nothing the figure
+% does not already show.
+warn_state   = warning('off','MATLAB:Axes:NegativeDataInLogAxis');
+
+n_col  = 5;
+n_row  = ceil(numel(example_clus)/n_col);
+figure('Color','w','Position',[100 100 1800 240*max(n_row,2)]);
 for k = 1:numel(example_clus)
     clu       = example_clus(k);
     ac        = autocorr_sess{s}(clu,:);
     start_idx = start_idx_sess{s}(clu);
     t_fit     = lags_sec(start_idx:end);
 
-    subplot(4,5,k);
+    subplot(n_row,n_col,k);
     h_data = plot(lags_sec,ac,'k-');
     hold on
     h_single = plot(t_fit, c_single_ex(clu)*exp(-t_fit./tau_single_sess{s}(clu)), ...
@@ -455,47 +478,17 @@ for k = 1:numel(example_clus)
     text(0.95,0.85,sprintf('R^2 = %.2f',r2_multi_sess{s}(clu)),'Units','normalized', ...
         'Color',col_multi,'HorizontalAlignment','right','VerticalAlignment','top');
     if k == 1
-        legend(h,labels,'Box','off');
+        % bottom left: the R^2 annotations sit top right
+        legend(h,labels,'Box','off','Location','southwest');
     end
 end
-sgtitle(sprintf('%s - example fits',session_labels{s}));
+sgtitle(sprintf('%s - example fits, mixture R^2 >= %.2f', ...
+    session_labels{s}, r2_plot_thresh));
 
-% --- the two fits against each other, and the tau distributions ---
-figure('Color','w','Position',[300 300 1100 450]);
-
-subplot(1,2,1);
-cmp  = incl_single & incl_multi;
-rmat = corrcoef(tau_single_sess{s}(cmp), tau_eff_sess{s}(cmp));
-loglog(tau_single_sess{s}(cmp), tau_eff_sess{s}(cmp),'k.','MarkerSize',10);
-hold on
-lims = [min([tau_single_sess{s}(cmp);tau_eff_sess{s}(cmp)]), ...
-        max([tau_single_sess{s}(cmp);tau_eff_sess{s}(cmp)])];
-plot(lims,lims,'r--');
-xlabel('Single-exponential \tau (s)');
-ylabel('Mixture \tau_{eff} (s)');
-axis equal
-box off
-title(sprintf('n = %d units, r = %.2f',nnz(cmp),rmat(1,2)));
-
-subplot(1,2,2);
-histogram(tau_incl,'BinWidth',0.25,'Normalization','probability', ...
-    'FaceColor',col_single,'FaceAlpha',0.5,'EdgeColor','none');
-hold on
-histogram(tau_eff_incl,'BinWidth',0.25,'Normalization','probability', ...
-    'FaceColor',col_multi,'FaceAlpha',0.5,'EdgeColor','none');
-xline(median(tau_incl),'--','Color',col_single,'LineWidth',1.5);
-xline(median(tau_eff_incl),'--','Color',col_multi,'LineWidth',1.5);
-xlabel('\tau (s)');
-ylabel('Probability');
-legend({'single-exp \tau','mixture \tau_{eff}'},'Box','off');
-box off
-title(sprintf('R^2 >= %.1f: n = %d single, %d mixture', ...
-    r2_thresh, numel(tau_incl), numel(tau_eff_incl)));
-
-sgtitle(sprintf('%s',session_labels{s}));
+clear restore_warn
 
 %% 10. Save
-save_output = 0;%flip to 1 to save to local directory
+save_output = 1;%flip to 0 to skip writing outputs to disk
 
 if save_output == 1
     tau_struct = struct;

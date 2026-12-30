@@ -33,8 +33,22 @@ Command line (`python fit_hmm.py --help`):
 | Option | Default | Meaning |
 |---|---|---|
 | `--h5 PATH` | none | fit a session file; without it, fit a simulated session |
-| `-K` | `3` | number of states (at least 2) |
+| `-K` | `4` | number of states (at least 2) |
 | `--seeds` | `5` | number of random starts (seeds 0 .. n-1) |
+| `--seed-list` | none | explicit EM seeds, comma separated, instead of `--seeds` |
+| `--out PATH` | none | write the best fit (E, A, posterior, state, rates) to an `.h5` |
+
+By default the script takes five random starts and keeps whichever reaches the highest
+log likelihood. EM is a hill climb, so the starting point decides which local optimum it
+reaches: `--seed-list` names the start instead of drawing it, which is how a particular
+fit is reproduced rather than approximated. The fit published with this folder came from
+seed 43, so `--seed-list 43` returns exactly that fit, and is also five times quicker
+than the default. On the demo session the default five starts reach -638604.0 (seed 0)
+against seed 43's -638599.6, and number the states differently; after relabelling, the
+two decode all 120000 bins identically.
+
+Without `--h5` the script simulates a session and fits that, which is the quickest way
+to check an installation works before pointing it at real data.
 """
 
 from __future__ import annotations
@@ -54,7 +68,7 @@ BIN_S = 0.01
 
 
 def read_session_h5(path: str) -> tuple[list[np.ndarray], float]:
-    """Read one session file (`SSM_impl/data/sessions/<session>.h5`).
+    """Read one session of spike times from an `.h5` (see the format note below).
 
     The file stores every unit's spike times end to end in `spikes/times` (float, s).
     Unit i's spikes are `times[index[i]:index[i + 1]]`, with `spikes/index` (int, length
@@ -78,6 +92,50 @@ def read_session_h5(path: str) -> tuple[list[np.ndarray], float]:
         t, idx = h["spikes/times"][:], h["spikes/index"][:]
         duration_s = float(h.attrs["duration_s"])
     return [t[idx[i]:idx[i + 1]] for i in range(len(idx) - 1)], duration_s
+
+
+def write_fit_h5(path: str, params: dict, post: np.ndarray, rates: np.ndarray,
+                 bin_s: float = BIN_S) -> None:
+    """Write one fit to an `.h5` so another program can draw it.
+
+    Datasets are stored exactly as they are used here, so a reader that transposes on
+    load (MATLAB's `h5read` does) sees the transpose of the shapes below.
+
+    Parameters
+    ----------
+    path : str
+        File to write; an existing file is replaced.
+    params : dict
+        A `fit` result.
+    post : np.ndarray, shape (T, K)
+        Posterior from `posterior`.
+    rates : np.ndarray, shape (K, N)
+        Firing rates from `state_rates`.
+    bin_s : float, default 0.01
+        Bin width (s), stored as an attribute.
+
+    Notes
+    -----
+    States are in the order EM happened to find them, which differs from seed to seed.
+    Nothing here maps them onto behavior; a reader that needs named states has to do
+    that itself.
+    """
+    import h5py
+
+    with h5py.File(path, "w") as h:
+        h.attrs["bin_s"] = bin_s
+        h.attrs["seed"] = params["seed"]
+        h.attrs["loglik"] = params["loglik"]
+        h.attrs["n_iter"] = params["n_iter"]
+        h.attrs["converged"] = params["converged"]
+        # gzip throughout: the posterior is much the largest piece and compresses
+        # well, which matters when the file travels with a manuscript.
+        gz = dict(compression="gzip", compression_opts=9)
+        h.create_dataset("E", data=params["E"], **gz)                        # (K, N + 1)
+        h.create_dataset("A", data=params["A"], **gz)                        # (K, K)
+        h.create_dataset("posterior", data=post.astype(np.float32), **gz)    # (T, K)
+        h.create_dataset("state", data=post.argmax(1).astype(np.int8), **gz) # (T,)
+        h.create_dataset("rates", data=rates, **gz)                          # (K, N)
 
 
 def _bin_units(spikes, n_bins, bin_s):
@@ -436,8 +494,13 @@ if __name__ == "__main__":
     ap = argparse.ArgumentParser(description="Fit the unit-average HMM to a simulated or "
                                              "recorded session.")
     ap.add_argument("--h5", default=None, help="session .h5 to fit (default: simulate one)")
-    ap.add_argument("-K", type=int, default=3, help="number of states, at least 2 (default 3)")
+    ap.add_argument("-K", type=int, default=4, help="number of states, at least 2 (default 4)")
     ap.add_argument("--seeds", type=int, default=5, help="number of random starts (default 5)")
+    # Naming the seeds reproduces a particular fit instead of searching for a good one:
+    # the fit published with this folder is seed 43.
+    ap.add_argument("--seed-list", default=None,
+                    help="explicit EM seeds, comma separated, instead of 0 .. --seeds-1")
+    ap.add_argument("--out", default=None, help="write the best fit to this .h5")
     args = ap.parse_args()
     if args.K < 2:
         ap.error(f"-K must be at least 2, got {args.K}")
@@ -451,8 +514,11 @@ if __name__ == "__main__":
         print(f"simulated {len(spikes)} units, {dur:.0f} s, {args.K} true states")
 
     W = bin_weights(spikes, dur)
-    best, fits = fit_best(W, K=args.K, seeds=range(args.seeds))
-    path = decode(best, W)
+    seeds = ([int(s) for s in args.seed_list.split(",")] if args.seed_list
+             else range(args.seeds))
+    best, fits = fit_best(W, K=args.K, seeds=seeds)
+    post = posterior(best, W)
+    path = post.argmax(1)
     print(f"T = {W.shape[0]} bins, N = {W.shape[1] - 1} units; "
           f"log L per seed: {[round(f['loglik'], 1) for f in fits]}")
     print(f"best seed {best['seed']}: {best['n_iter']} iterations, "
@@ -460,5 +526,8 @@ if __name__ == "__main__":
     if z is not None:
         agree = max(np.mean(np.asarray(p)[path] == z) for p in permutations(range(args.K)))
         print(f"agreement with the true states {agree:.3f}")
-    rates = state_rates(posterior(best, W), bin_counts(spikes, dur))
+    rates = state_rates(post, bin_counts(spikes, dur))
     print(f"state rates (Hz), shape {rates.shape}; mean per state {rates.mean(1).round(2)}")
+    if args.out:
+        write_fit_h5(args.out, best, post, rates)
+        print(f"wrote {args.out}")
